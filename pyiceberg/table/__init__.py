@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import itertools
+import logging
 import os
+import time
 import uuid
 import warnings
 from abc import ABC, abstractmethod
@@ -31,6 +33,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from pydantic import Field
 
 import pyiceberg.expressions.parser as parser
+from pyiceberg import __version__
 from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, And, BooleanExpression, EqualTo, IsNull, Or, Reference
 from pyiceberg.expressions.visitors import (
     ResidualEvaluator,
@@ -42,6 +45,12 @@ from pyiceberg.expressions.visitors import (
 )
 from pyiceberg.io import FileIO, load_file_io
 from pyiceberg.manifest import DataFile, DataFileContent, ManifestContent, ManifestEntry, ManifestFile
+from pyiceberg.metrics import (
+    CommitMetricsResult,
+    CommitReport,
+    LoggingMetricsReporter,
+    MetricsReporter,
+)
 from pyiceberg.partitioning import PARTITION_FIELD_ID_START, UNPARTITIONED_PARTITION_SPEC, PartitionKey, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.delete_file_index import DeleteFileIndex
@@ -56,6 +65,7 @@ from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, SortOrder
 from pyiceberg.table.update import (
     AddPartitionSpecUpdate,
     AddSchemaUpdate,
+    AddSnapshotUpdate,
     AddSortOrderUpdate,
     AssertCreate,
     AssertRefSnapshotId,
@@ -107,6 +117,8 @@ if TYPE_CHECKING:
 
     from pyiceberg.catalog import Catalog
     from pyiceberg.catalog.rest.scan_planning import RESTContentFile, RESTDeleteFile, RESTFileScanTask
+
+logger = logging.getLogger(__name__)
 
 ALWAYS_TRUE = AlwaysTrue()
 DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE = "downcast-ns-timestamp-to-us-on-write"
@@ -1146,6 +1158,7 @@ class Table:
     io: FileIO
     catalog: Catalog
     config: dict[str, str]
+    _metrics_reporter: MetricsReporter
 
     def __init__(
         self,
@@ -1155,6 +1168,7 @@ class Table:
         io: FileIO,
         catalog: Catalog,
         config: dict[str, str] = EMPTY_DICT,
+        metrics_reporter: MetricsReporter | None = None,
     ) -> None:
         self._identifier = identifier
         self.metadata = metadata
@@ -1162,6 +1176,12 @@ class Table:
         self.io = io
         self.catalog = catalog
         self.config = config
+        self._metrics_reporter = metrics_reporter if metrics_reporter is not None else LoggingMetricsReporter()
+
+    @property
+    def metrics_reporter(self) -> MetricsReporter:
+        """Return the MetricsReporter associated with this table."""
+        return self._metrics_reporter
 
     def transaction(self) -> Transaction:
         """Create a new transaction object to first stage the changes, and then commit them to the catalog.
@@ -1604,8 +1624,44 @@ class Table:
         if current != refreshed:
             raise ValueError(f"Table UUID does not match: current={current} != refreshed={refreshed}")
 
+    def _full_table_name(self) -> str:
+        ident_str = ".".join(self._identifier)
+        catalog_name = getattr(self.catalog, "name", None)
+        if catalog_name and isinstance(catalog_name, str) and "/" not in catalog_name and ":" not in catalog_name:
+            return f"{catalog_name}.{ident_str}"
+        return ident_str
+
+    def _report_commit_metrics(self, updates: tuple[TableUpdate, ...], total_duration_ns: int, attempts: int) -> None:
+        for update in updates:
+            if isinstance(update, AddSnapshotUpdate):
+                committed_snapshot = self.metadata.snapshot_by_id(update.snapshot.snapshot_id) or update.snapshot
+                if committed_snapshot.summary is None:
+                    continue
+                try:
+                    report = CommitReport(
+                        table_name=self._full_table_name(),
+                        snapshot_id=committed_snapshot.snapshot_id,
+                        sequence_number=committed_snapshot.sequence_number or INITIAL_SEQUENCE_NUMBER,
+                        operation=committed_snapshot.summary.operation.value,
+                        commit_metrics=CommitMetricsResult.from_snapshot_summary(
+                            committed_snapshot.summary.additional_properties,
+                            total_duration_ns=total_duration_ns,
+                            attempts=attempts,
+                        ),
+                        metadata={"pyiceberg-version": __version__},
+                    )
+                    self._metrics_reporter.report(report)
+                except Exception:
+                    logger.warning(
+                        "Failed to report commit metrics for table %s",
+                        self._full_table_name(),
+                        exc_info=logger.isEnabledFor(logging.DEBUG),
+                    )
+
     def _do_commit(self, updates: tuple[TableUpdate, ...], requirements: tuple[TableRequirement, ...]) -> None:
+        start_ns = time.perf_counter_ns()
         response = self.catalog.commit_table(self, requirements, updates)
+        total_duration_ns = time.perf_counter_ns() - start_ns
 
         # Ensure table uuid has not changed
         self._check_uuid(self.metadata, response.metadata)
@@ -1621,6 +1677,7 @@ class Table:
 
         self.metadata = response.metadata
         self.metadata_location = response.metadata_location
+        self._report_commit_metrics(updates, total_duration_ns=total_duration_ns, attempts=1)
 
     def __eq__(self, other: Any) -> bool:
         """Return the equality of two instances of the Table class."""
