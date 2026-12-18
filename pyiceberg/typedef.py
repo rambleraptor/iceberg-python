@@ -22,6 +22,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     Generic,
     Literal,
@@ -33,8 +34,19 @@ from typing import (
 )
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, RootModel
+from pydantic import (
+    AfterValidator,
+    AliasChoices,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    RootModel,
+    ValidationInfo,
+)
 from typing_extensions import Self
+
+from pyiceberg.exceptions import ValidationError
 
 if TYPE_CHECKING:
     from pyiceberg.expressions.literals import Literal as IcebergLiteral
@@ -92,6 +104,64 @@ Properties = dict[str, Any]
 """A dictionary type for properties in PyIceberg."""
 
 
+def transform_dict_value_to_str(dict: dict[str, Any]) -> dict[str, str]:
+    """Transform all values in the dictionary to string. Raise an error if any value is None."""
+    for key, value in dict.items():
+        if value is None:
+            raise ValueError(f"None type is not a supported value in properties: {key}")
+    return {k: str(v).lower() if isinstance(v, bool) else str(v) for k, v in dict.items()}
+
+
+StringProperties = Annotated[dict[str, str], BeforeValidator(transform_dict_value_to_str)]
+"""A string-to-string properties dict that coerces primitive values to strings and rejects None."""
+
+
+def _parse_source_id(v: Any) -> Any:
+    if isinstance(v, list):
+        if len(v) == 0:
+            raise ValueError("Empty source-ids is not allowed")
+        if len(v) > 1:
+            raise ValueError("Multi argument transforms are not yet supported")
+        return v[0]
+    return v
+
+
+SourceId = Annotated[
+    int,
+    BeforeValidator(_parse_source_id),
+    Field(
+        validation_alias=AliasChoices("source-id", "source-ids"),
+        serialization_alias="source-id",
+    ),
+]
+"""Field type accepting either `source-id` or a single-element `source-ids` list."""
+
+
+def IdIn(
+    collection: str,
+    *,
+    attr: str,
+    allow: frozenset[int] = frozenset(),
+    error_message: str | None = None,
+) -> AfterValidator:
+    """Validate that an integer ID exists in a previously validated sibling collection field."""
+
+    def _validate(v: int, info: ValidationInfo) -> int:
+        if v in allow:
+            return v
+        items = info.data.get(collection, ())
+        if any(getattr(item, attr) == v for item in items):
+            return v
+        msg = (
+            error_message.format(value=v, items=items)
+            if error_message
+            else f"{info.field_name} {v} can't be found in {collection}"
+        )
+        raise ValidationError(msg)
+
+    return AfterValidator(_validate)
+
+
 RecursiveDict = dict[str, Union[str, "RecursiveDict"]]
 """A recursive dictionary type for nested structures in PyIceberg."""
 
@@ -127,7 +197,12 @@ class IcebergBaseModel(BaseModel):
     https://pydantic-docs.helpmanual.io/usage/model_config/#change-behaviour-globally
     """
 
-    model_config = ConfigDict(populate_by_name=True, frozen=True)
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        serialize_by_alias=True,
+        frozen=True,
+    )
 
     def _exclude_private_properties(self, exclude: set[str] | None = None) -> set[str]:
         # A small trick to exclude private properties. Properties are serialized by pydantic,
@@ -138,14 +213,14 @@ class IcebergBaseModel(BaseModel):
         )
 
     def model_dump(
-        self, exclude_none: bool = True, exclude: set[str] | None = None, by_alias: bool = True, **kwargs: Any
+        self, exclude_none: bool = True, exclude: set[str] | None = None, by_alias: bool | None = None, **kwargs: Any
     ) -> dict[str, Any]:
         return super().model_dump(
             exclude_none=exclude_none, exclude=self._exclude_private_properties(exclude), by_alias=by_alias, **kwargs
         )
 
     def model_dump_json(
-        self, exclude_none: bool = True, exclude: set[str] | None = None, by_alias: bool = True, **kwargs: Any
+        self, exclude_none: bool = True, exclude: set[str] | None = None, by_alias: bool | None = None, **kwargs: Any
     ) -> str:
         return super().model_dump_json(
             exclude_none=exclude_none, exclude=self._exclude_private_properties(exclude), by_alias=by_alias, **kwargs
@@ -170,7 +245,7 @@ class IcebergRootModel(RootModel[T], Generic[T]):
     https://pydantic-docs.helpmanual.io/usage/model_config/#change-behaviour-globally
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(serialize_by_alias=True, frozen=True)
 
 
 class Record(StructProtocol):

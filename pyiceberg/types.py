@@ -43,9 +43,9 @@ from typing import (
 
 from pydantic import (
     BeforeValidator,
+    ConfigDict,
     Field,
     PrivateAttr,
-    SerializeAsAny,
     field_validator,
     model_serializer,
     model_validator,
@@ -53,7 +53,15 @@ from pydantic import (
 from pydantic_core.core_schema import ValidationInfo, ValidatorFunctionWrapHandler
 
 from pyiceberg.exceptions import ValidationError
-from pyiceberg.typedef import IcebergBaseModel, IcebergRootModel, L, TableVersion
+from pyiceberg.typedef import (
+    IcebergBaseModel,
+    IcebergRootModel,
+    L,
+    TableVersion,
+)
+from pyiceberg.typedef import (
+    transform_dict_value_to_str as transform_dict_value_to_str,
+)
 from pyiceberg.utils.parsing import ParseNumberFromBrackets
 from pyiceberg.utils.singleton import Singleton
 
@@ -71,14 +79,6 @@ DEFAULT_GEOGRAPHY_ALGORITHM = "spherical"
 GEOMETRY_REGEX = re.compile(r"geometry(?:\(\s*['\"]([^'\"]+)['\"]\s*\))?$")
 # Matches: geography, geography('CRS'), geography('crs', 'algo')
 GEOGRAPHY_REGEX = re.compile(r"geography(?:\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*['\"]([^'\"]+)['\"])?\s*\))?$")
-
-
-def transform_dict_value_to_str(dict: dict[str, Any]) -> dict[str, str]:
-    """Transform all values in the dictionary to string. Raise an error if any value is None."""
-    for key, value in dict.items():
-        if value is None:
-            raise ValueError(f"None type is not a supported value in properties: {key}")
-    return {k: str(v).lower() if isinstance(v, bool) else str(v) for k, v in dict.items()}
 
 
 def _parse_decimal_type(decimal: Any) -> tuple[int, int]:
@@ -175,6 +175,8 @@ class IcebergType(IcebergBaseModel):
         >>> repr(IcebergType())
         'IcebergType()'
     """
+
+    model_config = ConfigDict(polymorphic_serialization=True)
 
     @model_validator(mode="wrap")
     @classmethod
@@ -407,7 +409,7 @@ class NestedField(IcebergType):
 
     field_id: int = Field(alias="id")
     name: str = Field()
-    field_type: SerializeAsAny[IcebergType] = Field(alias="type")
+    field_type: IcebergType = Field(alias="type")
     required: bool = Field(default=False)
     doc: str | None = Field(default=None, repr=False)
     initial_default: DefaultValue | None = Field(alias="initial-default", default=None, repr=True)  # type: ignore
@@ -570,7 +572,7 @@ class ListType(IcebergType):
 
     type: Literal["list"] = Field(default="list")
     element_id: int = Field(alias="element-id")
-    element_type: SerializeAsAny[IcebergType] = Field(alias="element")
+    element_type: IcebergType = Field(alias="element")
     element_required: bool = Field(alias="element-required", default=True)
     _element_field: NestedField = PrivateAttr()
     _hash: int = PrivateAttr()
@@ -620,9 +622,9 @@ class MapType(IcebergType):
 
     type: Literal["map"] = Field(default="map")
     key_id: int = Field(alias="key-id")
-    key_type: SerializeAsAny[IcebergType] = Field(alias="key")
+    key_type: IcebergType = Field(alias="key")
     value_id: int = Field(alias="value-id")
-    value_type: SerializeAsAny[IcebergType] = Field(alias="value")
+    value_type: IcebergType = Field(alias="value")
     value_required: bool = Field(alias="value-required", default=True)
     _hash: int = PrivateAttr()
 
