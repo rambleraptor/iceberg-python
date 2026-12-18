@@ -24,12 +24,12 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from enum import IntEnum
 from functools import singledispatch
-from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, Generic, Optional, TypeAlias, TypeVar
 from typing import Literal as LiteralType
 from uuid import UUID
 
 import mmh3
-from pydantic import Field, PositiveInt, PrivateAttr
+from pydantic import BeforeValidator, Field, PlainSerializer, PositiveInt, PrivateAttr, WithJsonSchema
 
 from pyiceberg.exceptions import NotInstalledError
 from pyiceberg.expressions import (
@@ -238,6 +238,17 @@ def parse_transform(v: Any) -> Transform[Any, Any]:
         else:
             return UnknownTransform(transform=v)
     return v
+
+
+if TYPE_CHECKING:
+    SerializedTransform: TypeAlias = Transform[Any, Any]
+else:
+    SerializedTransform = Annotated[
+        Transform,
+        BeforeValidator(parse_transform),
+        PlainSerializer(lambda c: str(c), return_type=str),  # pylint: disable=W0108
+        WithJsonSchema({"type": "string"}, mode="serialization"),
+    ]
 
 
 class BucketTransform(Transform[S, int]):

@@ -21,16 +21,10 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from functools import cached_property, singledispatch
-from typing import Annotated, Any, Generic, TypeVar
+from typing import Any, Generic, TypeVar
 from urllib.parse import quote_plus
 
-from pydantic import (
-    BeforeValidator,
-    Field,
-    PlainSerializer,
-    WithJsonSchema,
-    model_validator,
-)
+from pydantic import Field
 
 from pyiceberg.exceptions import ValidationError
 from pyiceberg.schema import Schema
@@ -40,14 +34,14 @@ from pyiceberg.transforms import (
     HourTransform,
     IdentityTransform,
     MonthTransform,
+    SerializedTransform,
     Transform,
     TruncateTransform,
     UnknownTransform,
     VoidTransform,
     YearTransform,
-    parse_transform,
 )
-from pyiceberg.typedef import IcebergBaseModel, Record
+from pyiceberg.typedef import IcebergBaseModel, Record, SourceId
 from pyiceberg.types import (
     DateType,
     IcebergType,
@@ -76,14 +70,9 @@ class PartitionField(IcebergBaseModel):
         name(str): The name of this partition field.
     """
 
-    source_id: int = Field(alias="source-id")
+    source_id: SourceId
     field_id: int = Field(alias="field-id")
-    transform: Annotated[  # type: ignore
-        Transform,
-        BeforeValidator(parse_transform),
-        PlainSerializer(lambda c: str(c), return_type=str),  # pylint: disable=W0108
-        WithJsonSchema({"type": "string"}, mode="serialization"),
-    ] = Field()
+    transform: SerializedTransform = Field()
     name: str = Field()
 
     def __init__(
@@ -104,20 +93,6 @@ class PartitionField(IcebergBaseModel):
             data["name"] = name
 
         super().__init__(**data)
-
-    @model_validator(mode="before")
-    @classmethod
-    def map_source_ids_onto_source_id(cls, data: Any) -> Any:
-        if isinstance(data, dict):
-            if "source-id" not in data and "source-ids" in data:
-                source_ids = data["source-ids"]
-                if isinstance(source_ids, list):
-                    if len(source_ids) == 0:
-                        raise ValueError("Empty source-ids is not allowed")
-                    if len(source_ids) > 1:
-                        raise ValueError("Multi argument transforms are not yet supported")
-                    data["source-id"] = source_ids[0]
-        return data
 
     def __str__(self) -> str:
         """Return the string representation of the PartitionField class."""

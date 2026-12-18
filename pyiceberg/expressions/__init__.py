@@ -24,7 +24,7 @@ from functools import cached_property
 from typing import Any, TypeAlias
 from typing import Literal as TypingLiteral
 
-from pydantic import ConfigDict, Field, SerializeAsAny, model_validator
+from pydantic import ConfigDict, Field, model_validator
 from pydantic_core.core_schema import ValidatorFunctionWrapHandler
 
 from pyiceberg.expressions.literals import AboveMax, BelowMin, Literal, literal
@@ -51,6 +51,8 @@ def _to_literal(value: L | Literal[L]) -> Literal[L]:
 
 class BooleanExpression(IcebergBaseModel, ABC):
     """An expression that evaluates to a boolean."""
+
+    model_config = ConfigDict(polymorphic_serialization=True)
 
     @abstractmethod
     def __invert__(self) -> BooleanExpression:
@@ -128,7 +130,7 @@ class BooleanExpression(IcebergBaseModel, ABC):
         return handler(v)
 
 
-SerializableBooleanExpression: TypeAlias = SerializeAsAny["BooleanExpression"]
+SerializableBooleanExpression: TypeAlias = BooleanExpression
 
 
 def _build_balanced_tree(
@@ -872,7 +874,7 @@ class LiteralPredicate(UnboundPredicate, ABC):
     type: TypingLiteral["lt", "lt-eq", "gt", "gt-eq", "eq", "not-eq", "starts-with", "not-starts-with"] = Field(alias="type")
     term: UnboundTerm
     value: LiteralValue = Field()
-    model_config = ConfigDict(populate_by_name=True, frozen=True, arbitrary_types_allowed=True)
+    model_config = ConfigDict(arbitrary_types_allowed=True)
 
     def __init__(self, term: str | UnboundTerm, literal: Any | None = None, **kwargs: Any) -> None:
         if literal is None and "value" in kwargs:
