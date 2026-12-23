@@ -56,6 +56,7 @@ from pyiceberg.catalog.rest.auth import (
     AuthManagerAdapter,
     AuthManagerFactory,
     LegacyOAuth2AuthManager,
+    OAuth2AuthManager,
 )
 from pyiceberg.catalog.rest.response import _handle_non_200_response
 from pyiceberg.catalog.rest.scan_planning import (
@@ -786,8 +787,28 @@ class RestCatalog(Catalog):
         super().__init__(name, **properties)
         self._auth_manager: AuthManager | None = None
         self.uri = properties[URI]
-        self._fetch_config()
-        self._session = self._create_session()
+        init_auth_config = self.properties.get(AUTH)
+        init_token_session_config = self._token_session_config()
+        try:
+            self._fetch_config()
+            self._session = self._create_session(
+                init_auth_config=init_auth_config,
+                init_token_session_config=init_token_session_config,
+            )
+        except Exception:
+            self._close_auth_manager()
+            self._auth_manager = None
+            raise
+
+    def _token_session_config(self) -> tuple[Any, ...]:
+        """Snapshot the catalog properties that affect `_create_token_session`."""
+        return (
+            self.properties.get(SSL),
+            self.properties.get(REST_CLIENT_CONNECTION_TIMEOUT_MS),
+            self.properties.get(REST_CLIENT_SOCKET_TIMEOUT_MS),
+            self.properties.get(REST_CLIENT_MAX_RETRIES),
+            self.properties.get(REST_CLIENT_RETRY_BACKOFF_FACTOR),
+        )
 
     def _create_token_session(self) -> Session:
         """Create an unauthenticated Session sharing the catalog's HTTP adapter, SSL, and User-Agent settings."""
@@ -800,7 +821,22 @@ class RestCatalog(Catalog):
             _apply_ssl_config(session, ssl_config)
         return session
 
-    def _create_session(self) -> Session:
+    def _replace_oauth2_token_session(self, auth_manager: OAuth2AuthManager) -> None:
+        """Swap the OAuth2 token provider's HTTP session to reflect merged `/v1/config` settings while keeping its token."""
+        provider = auth_manager.token_provider
+        new_session = self._create_token_session()
+        with provider._lock:
+            old_session = provider._session
+            provider._session = new_session
+        if old_session is not None:
+            old_session.close()
+
+    def _create_session(
+        self,
+        *,
+        init_auth_config: Any = None,
+        init_token_session_config: tuple[Any, ...] | None = None,
+    ) -> Session:
         """Create a request session with provided catalog configuration."""
         session = Session()
 
@@ -834,12 +870,33 @@ class RestCatalog(Catalog):
             if auth_type != CUSTOM and auth_impl:
                 raise ValueError("auth.impl can only be specified when using custom auth.type")
 
-            if auth_type == "oauth2" and "session" not in auth_type_config:
-                auth_type_config = {**auth_type_config, "session": self._create_token_session()}
+            # Mirror Java's RESTSessionCatalog + OAuth2Manager: reuse the AuthManager (and cached token)
+            # from `/v1/config` when auth config is unchanged, updating the refresh session if needed.
+            if self._auth_manager is not None and auth_config == init_auth_config:
+                if (
+                    isinstance(self._auth_manager, OAuth2AuthManager)
+                    and "session" not in auth_type_config
+                    and self._token_session_config() != init_token_session_config
+                ):
+                    self._replace_oauth2_token_session(self._auth_manager)
+            else:
+                self._close_auth_manager()
+                self._auth_manager = None
+                token_session: Session | None = None
+                if auth_type == "oauth2" and "session" not in auth_type_config:
+                    token_session = self._create_token_session()
+                    auth_type_config = {**auth_type_config, "session": token_session}
+                try:
+                    self._auth_manager = AuthManagerFactory.create(auth_impl or auth_type, auth_type_config)
+                except Exception:
+                    if token_session is not None:
+                        token_session.close()
+                    raise
 
-            self._auth_manager = AuthManagerFactory.create(auth_impl or auth_type, auth_type_config)
             session.auth = AuthManagerAdapter(self._auth_manager)
         else:
+            self._close_auth_manager()
+            self._auth_manager = None
             self._auth_manager = self._create_legacy_oauth2_auth_manager(session)
             session.auth = AuthManagerAdapter(self._auth_manager)
 
@@ -1285,14 +1342,17 @@ class RestCatalog(Catalog):
         try:
             with self._create_session() as session:
                 response = session.get(self.url(Endpoints.get_config, prefixed=False), params=params)
-        finally:
+            if isinstance(self._auth_manager, LegacyOAuth2AuthManager):
+                self._auth_manager = None
+            try:
+                response.raise_for_status()
+            except HTTPError as exc:
+                _handle_non_200_response(exc, {})
+            config_response = ConfigResponse.model_validate_json(response.text)
+        except Exception:
             self._close_auth_manager()
             self._auth_manager = None
-        try:
-            response.raise_for_status()
-        except HTTPError as exc:
-            _handle_non_200_response(exc, {})
-        config_response = ConfigResponse.model_validate_json(response.text)
+            raise
 
         config = config_response.defaults
         config.update(self.properties)
