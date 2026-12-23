@@ -35,6 +35,7 @@ from pyiceberg.catalog.rest import (
     _user_agent,
 )
 from pyiceberg.catalog.rest.auth import (
+    AuthManager,
     AuthManagerAdapter,
     BasicAuthManager,
     EntraAuthManager,
@@ -44,6 +45,7 @@ from pyiceberg.catalog.rest.auth import (
     OAuth2AuthManager,
     OAuth2TokenProvider,
 )
+from pyiceberg.exceptions import ServerError
 from tests.catalog.test_rest import _local_rest_server_503_then_200
 
 TEST_URI = "https://iceberg-test-catalog/"
@@ -359,8 +361,10 @@ def test_rest_catalog_passes_ssl_settings_to_oauth2_token_request(rest_mock: Moc
 
     assert catalog._session.auth.auth_manager.auth_header() == "Bearer token"  # type: ignore[union-attr]
 
-    assert rest_mock.last_request.verify == "/ca.pem"
-    assert rest_mock.last_request.cert == ("/cert.pem", "/key.pem")
+    token_requests = [request for request in rest_mock.request_history if request.url == token_url]
+    assert len(token_requests) == 1
+    assert token_requests[0].verify == "/ca.pem"
+    assert token_requests[0].cert == ("/cert.pem", "/key.pem")
 
 
 def test_oauth2_token_provider_pickle_round_trip(requests_mock: Mocker) -> None:
@@ -448,9 +452,9 @@ def test_rest_catalog_oauth2_session_retries_matching_java() -> None:
             finally:
                 catalog.close()
 
-            # 2 calls during _fetch_config (failure then 200) + 1 call for the catalog session
-            assert server["token_calls"] == 3
-            assert server["user_agents"] == [_user_agent()] * 3
+            # 2 calls during _fetch_config (failure then 200); catalog session reuses the cached token
+            assert server["token_calls"] == 2
+            assert server["user_agents"] == [_user_agent()] * 2
 
 
 def test_rest_catalog_oauth2_does_not_retry_non_retryable_post_statuses() -> None:
@@ -493,3 +497,194 @@ def test_rest_catalog_with_custom_auth_manager_without_close(rest_mock: Mocker) 
 
     assert rest_mock.last_request.headers["Authorization"] == "Bearer custom-token"
     catalog.close()
+
+
+def test_rest_catalog_reuses_oauth2_token_from_config_fetch(requests_mock: Mocker) -> None:
+    token_url = f"{TEST_URI}v1/oauth/tokens"
+    token_mock = requests_mock.post(
+        token_url,
+        json={"access_token": "initial_token", "token_type": "Bearer", "expires_in": 3600},
+    )
+    requests_mock.get(f"{TEST_URI}v1/config", json={"defaults": {}, "overrides": {}})
+    requests_mock.get(f"{TEST_URI}v1/namespaces", json={"namespaces": [["foo"]]})
+
+    catalog = RestCatalog(
+        "rest",
+        uri=TEST_URI,
+        auth={"type": "oauth2", "oauth2": {"client_id": "client", "client_secret": "secret", "token_url": token_url}},  # type: ignore[arg-type]
+    )
+    try:
+        assert catalog.list_namespaces() == [("foo",)]
+    finally:
+        catalog.close()
+
+    assert token_mock.call_count == 1
+    config_and_ns = [r for r in requests_mock.request_history if r.url != token_url]
+    assert [r.headers["Authorization"] for r in config_and_ns] == ["Bearer initial_token", "Bearer initial_token"]
+
+
+def test_rest_catalog_updates_oauth2_token_session_on_config_override_while_keeping_token(requests_mock: Mocker) -> None:
+    token_url = f"{TEST_URI}v1/oauth/tokens"
+    token_mock = requests_mock.post(
+        token_url,
+        json={"access_token": "initial_token", "token_type": "Bearer", "expires_in": 3600},
+    )
+    requests_mock.get(
+        f"{TEST_URI}v1/config",
+        json={
+            "defaults": {},
+            "overrides": {
+                REST_CLIENT_CONNECTION_TIMEOUT_MS: "15000",
+                REST_CLIENT_MAX_RETRIES: "4",
+            },
+        },
+    )
+    requests_mock.get(f"{TEST_URI}v1/namespaces", json={"namespaces": [["foo"]]})
+
+    created_sessions: list[requests.Session] = []
+    orig_create_token_session = RestCatalog._create_token_session
+
+    def _recording_create_token_session(self: RestCatalog) -> requests.Session:
+        session = orig_create_token_session(self)
+        created_sessions.append(session)
+        return session
+
+    with (
+        patch.object(RestCatalog, "_create_token_session", _recording_create_token_session),
+        patch.object(requests.Session, "close", autospec=True, wraps=requests.Session.close) as mock_close,
+    ):
+        catalog = RestCatalog(
+            "rest",
+            uri=TEST_URI,
+            auth={"type": "oauth2", "oauth2": {"client_id": "client", "client_secret": "secret", "token_url": token_url}},  # type: ignore[arg-type]
+        )
+        assert len(created_sessions) == 2
+        init_token_session, catalog_token_session = created_sessions
+        closed_sessions = [call.args[0] for call in mock_close.call_args_list]
+        assert init_token_session in closed_sessions
+        assert catalog_token_session not in closed_sessions
+
+        assert isinstance(catalog._auth_manager, OAuth2AuthManager)
+        assert catalog._auth_manager.token_provider._session is catalog_token_session
+        adapter = catalog_token_session.adapters["https://"]
+        assert isinstance(adapter, _RetryTimeoutHTTPAdapter)
+        assert adapter._timeout == 15.0
+        assert adapter.max_retries.total == 4
+
+        # The token fetched during /v1/config is still reused without another token request.
+        assert catalog.list_namespaces() == [("foo",)]
+        assert token_mock.call_count == 1
+        catalog.close()
+
+    # Caller-provided custom session must not be replaced even when /v1/config overrides connection settings.
+    custom_session = requests.Session()
+    catalog = RestCatalog(
+        "rest",
+        uri=TEST_URI,
+        auth={
+            "type": "oauth2",
+            "oauth2": {
+                "client_id": "client",
+                "client_secret": "secret",
+                "token_url": token_url,
+                "session": custom_session,
+            },
+        },  # type: ignore[arg-type]
+    )
+    try:
+        assert isinstance(catalog._auth_manager, OAuth2AuthManager)
+        assert catalog._auth_manager.token_provider._session is custom_session
+    finally:
+        catalog.close()
+
+
+def test_rest_catalog_recreates_auth_manager_when_config_overrides_auth(requests_mock: Mocker) -> None:
+    init_token_url = f"{TEST_URI}v1/oauth/init-tokens"
+    catalog_token_url = f"{TEST_URI}v1/oauth/catalog-tokens"
+    init_token_mock = requests_mock.post(
+        init_token_url,
+        json={"access_token": "init_token", "token_type": "Bearer", "expires_in": 3600},
+    )
+    catalog_token_mock = requests_mock.post(
+        catalog_token_url,
+        json={"access_token": "catalog_token", "token_type": "Bearer", "expires_in": 3600},
+    )
+    requests_mock.get(
+        f"{TEST_URI}v1/config",
+        json={
+            "defaults": {},
+            "overrides": {
+                "auth": {
+                    "type": "oauth2",
+                    "oauth2": {"client_id": "client2", "client_secret": "secret2", "token_url": catalog_token_url},
+                }
+            },
+        },
+    )
+    requests_mock.get(f"{TEST_URI}v1/namespaces", json={"namespaces": [["foo"]]})
+
+    catalog = RestCatalog(
+        "rest",
+        uri=TEST_URI,
+        auth={"type": "oauth2", "oauth2": {"client_id": "client1", "client_secret": "secret1", "token_url": init_token_url}},  # type: ignore[arg-type]
+    )
+    try:
+        assert catalog.list_namespaces() == [("foo",)]
+        assert requests_mock.last_request.headers["Authorization"] == "Bearer catalog_token"
+    finally:
+        catalog.close()
+
+    assert init_token_mock.call_count == 1
+    assert catalog_token_mock.call_count == 1
+
+
+def test_rest_catalog_closes_auth_manager_when_config_fetch_fails(requests_mock: Mocker) -> None:
+    token_url = f"{TEST_URI}v1/oauth/tokens"
+    requests_mock.post(
+        token_url,
+        json={"access_token": "initial_token", "token_type": "Bearer", "expires_in": 3600},
+    )
+    requests_mock.get(f"{TEST_URI}v1/config", status_code=500, text="")
+
+    with patch.object(OAuth2AuthManager, "close", autospec=True, wraps=OAuth2AuthManager.close) as mock_close:
+        with pytest.raises(ServerError):
+            RestCatalog(
+                "rest",
+                uri=TEST_URI,
+                auth={"type": "oauth2", "oauth2": {"client_id": "client", "client_secret": "secret", "token_url": token_url}},  # type: ignore[arg-type]
+            )
+        assert mock_close.call_count == 1
+
+
+class _CountingAuthManager(AuthManager):
+    """Custom AuthManager that counts instantiations and closes."""
+
+    init_count: int = 0
+    close_count: int = 0
+
+    def __init__(self) -> None:
+        type(self).init_count += 1
+
+    def auth_header(self) -> str:
+        return "Bearer counted-token"
+
+    def close(self) -> None:
+        type(self).close_count += 1
+
+
+def test_rest_catalog_reuses_custom_auth_manager_from_config_fetch(requests_mock: Mocker) -> None:
+    _CountingAuthManager.init_count = 0
+    _CountingAuthManager.close_count = 0
+    requests_mock.get(f"{TEST_URI}v1/config", json={"defaults": {}, "overrides": {}})
+    requests_mock.get(f"{TEST_URI}v1/namespaces", json={"namespaces": [["foo"]]})
+
+    catalog = RestCatalog(
+        "rest",
+        uri=TEST_URI,
+        auth={"type": "custom", "impl": f"{__name__}._CountingAuthManager", "custom": {}},  # type: ignore[arg-type]
+    )
+    assert _CountingAuthManager.init_count == 1
+    assert _CountingAuthManager.close_count == 0
+    assert catalog.list_namespaces() == [("foo",)]
+    catalog.close()
+    assert _CountingAuthManager.close_count == 1
